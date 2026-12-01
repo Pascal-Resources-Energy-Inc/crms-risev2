@@ -814,6 +814,85 @@
         // before an automatic update replaces the page.
         if (offlineLoginPending || (identifier && identifier.value) || (password && password.value)) event.preventDefault();
     });
+    async function onlineLoginRequest(url, options) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10000);
+        try {
+            return await fetch(url, { credentials: 'same-origin', cache: 'no-store', ...options, signal: controller.signal });
+        } catch (error) {
+            if (error && ['TypeError', 'AbortError'].includes(error.name)) {
+                const unreachable = new Error('The app server is unavailable.');
+                unreachable.code = 'LOGIN_UNREACHABLE';
+                throw unreachable;
+            }
+            throw error;
+        } finally { clearTimeout(timer); }
+    }
+    async function rejectInactiveLogin(response, result) {
+        if (response.status !== 403 || !result || result.code !== 'account_inactive') return;
+        const id = Number(result.user_id);
+        if (Number.isSafeInteger(id) && id > 0 && typeof OfflineAuth.revoke === 'function') {
+            try { await OfflineAuth.revoke(id); } catch (_) { /* The server denial still prevents sign-in. */ }
+        }
+        const denied = new Error(result.message || 'Your account is inactive. Contact your administrator.');
+        denied.code = 'account_inactive';
+        throw denied;
+    }
+    async function signInConnected(identifier, password, role) {
+        if (navigator.onLine === false) return null;
+        const loginUrl = new URL('../login', window.location.href).href;
+        let result;
+        try {
+            const page = await onlineLoginRequest(loginUrl, { headers: { Accept: 'text/html' } });
+            if (!page.ok) {
+                await rejectInactiveLogin(page, await page.json().catch(() => null));
+                throw new Error('Unable to open secure sign-in. Please try again when the app server is ready.');
+            }
+            const document = new DOMParser().parseFromString(await page.text(), 'text/html');
+            const meta = document.querySelector('meta[name="csrf-token"]');
+            const input = document.querySelector('input[name="_token"]');
+            const token = (meta && meta.getAttribute('content')) || (input && input.value);
+            if (!token) throw new Error('Secure sign-in could not start. Open the online login page and try again.');
+            const body = new URLSearchParams({ email: identifier, password, selected_role: role, _token: token });
+            const response = await onlineLoginRequest(loginUrl, {
+                method: 'POST', body, headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' }
+            });
+            result = await response.json().catch(() => null);
+            await rejectInactiveLogin(response, result);
+            if (!response.ok || !result || !result.success || !result.user) {
+                const firstError = result && result.errors && Object.values(result.errors).flat()[0];
+                throw new Error(firstError || (result && result.message) || 'Unable to sign in. Check your account type and credentials.');
+            }
+        } catch (error) {
+            if (error.code === 'LOGIN_UNREACHABLE') return null;
+            throw error;
+        }
+        window.OfflineDataConfig = window.OfflineDataConfig || {};
+        window.OfflineDataConfig.user = result.user;
+        let warning = '';
+        try {
+            if (result.offline_login === null) {
+                await OfflineAuth.forget(result.user.id);
+                await OfflineAuth.startSession(result.user);
+            } else if (result.offline_login) {
+                if (!window.OfflineData) throw new Error('Offline data files are not ready.');
+                const prepared = await Promise.allSettled([OfflineData.refresh(), OfflineData.refreshAssets()]);
+                if (prepared[0].status === 'rejected') throw prepared[0].reason;
+                if (prepared[1].status === 'rejected') throw prepared[1].reason;
+                const snapshot = prepared[0].value;
+                const grant = snapshot && snapshot.offline_login;
+                if (!grant || grant.credential_version !== result.offline_login.credential_version || Number((grant.user || {}).id) !== Number(result.user.id)) {
+                    throw new Error('Account credentials changed during setup. Sign in again to prepare offline access.');
+                }
+                const enrollment = await OfflineAuth.enroll(grant, password, identifier);
+                await OfflineAuth.startSession(enrollment.user);
+            } else throw new Error('Offline sign-in was not prepared. Sign in again while connected before going offline.');
+        } catch (error) {
+            if (error.code === 'account_inactive') throw error;
+            warning = error.message || 'Offline preparation did not finish.';
+        }
+        return { user: result.user, redirect: result.redirect || new URL('../home', window.location.href).href, warning };
+    }
     async function handleOfflineLogin(event) {
         event.preventDefault();
         if (offlineLoginPending) return;
@@ -828,8 +907,15 @@
         if (loader) loader.style.display = 'none';
         try {
             if (!window.OfflineAuth) throw new Error('Offline sign-in files are not ready. Connect and update the offline version.');
+            const connected = await signInConnected(identifier, password, role);
+            if (connected) {
+                document.getElementById('password').value = '';
+                await Swal.fire({ icon: connected.warning ? 'warning' : 'success', title: 'Signed in online', text: connected.warning ? 'Signed in online. ' + connected.warning : 'Your account and offline data are up to date.', timer: connected.warning ? undefined : 900, showConfirmButton: !!connected.warning });
+                window.location.href = connected.redirect;
+                return;
+            }
             const user = await OfflineAuth.authenticate(identifier, password, role);
-            OfflineAuth.startSession(user);
+            await OfflineAuth.startSession(user);
             document.getElementById('password').value = '';
             if (loader) loader.style.display = 'none';
             await Swal.fire({ icon: 'success', title: 'Signed in offline', text: 'Welcome back, ' + user.name + '!', timer: 900, showConfirmButton: false });

@@ -14,16 +14,17 @@ const grant = { user, identifiers: [user.email], credential_version: 'example-ve
 const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => 'application/json' }, json: async () => structuredClone(body) });
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function harness({ online = true, fetcher, auth = {}, data = {} } = {}) {
+function harness({ online = true, fetcher, auth = {}, data = {}, inactiveId = null } = {}) {
     const calls = [], alerts = [], formValues = new Map([['email', ' example@example.invalid '], ['password', 'example-password'], ['selected_role', 'dealer']]);
     let submit;
-    const form = { action: 'https://example.test/team/login', addEventListener(name, handler) { if (name === 'submit') submit = handler; } };
+    const tokenInput = { value: 'old-csrf-token' }, tokenMeta = { value: 'old-csrf-token', setAttribute(name, value) { this.value = value; } };
+    const form = { action: 'https://example.test/team/login', querySelector: () => tokenInput, addEventListener(name, handler) { if (name === 'submit') submit = handler; } };
     const nodes = {
         loginForm: form, signinButton: { disabled: false, innerHTML: 'Sign in' }, password: { value: 'example-password' }, offlineSetupStatus: { textContent: '' }
     };
     const context = vm.createContext({
         navigator: { onLine: online }, AbortController, setTimeout, clearTimeout,
-        document: { getElementById: id => nodes[id] },
+        document: { getElementById: id => nodes[id], querySelector: () => tokenMeta },
         FormData: class { get(key) { return formValues.get(key); } delete(key) { formValues.delete(key); } },
         async fetch(url, options) { calls.push({ type: 'fetch', url, method: options.method }); return fetcher ? fetcher(url, options) : response({ success: true, user, offline_login: grant, redirect: '/dashboard' }); },
         Swal: { async fire(value) { alerts.push(value); } },
@@ -33,7 +34,8 @@ function harness({ online = true, fetcher, auth = {}, data = {} } = {}) {
                 async authenticate(identifier, password, role) { calls.push({ type: 'authenticate', identifier, password, role }); return structuredClone(user); },
                 async startSession(value) { calls.push({ type: 'session', user: value }); },
                 async enroll(value, password, identifier) { calls.push({ type: 'enroll', grant: value, password, identifier }); return { user: { ...user, offlineExpiresAt: grant.expires_at } }; },
-                async forget(id) { calls.push({ type: 'forget', id }); }, ...auth
+                async forget(id) { calls.push({ type: 'forget', id }); },
+                async revoke(id) { calls.push({ type: 'revoke', id }); }, ...auth
             },
             OfflineData: {
                 async refresh() { calls.push({ type: 'refresh' }); return { user, offline_login: structuredClone(grant) }; },
@@ -41,8 +43,8 @@ function harness({ online = true, fetcher, auth = {}, data = {} } = {}) {
             }
         }
     });
-    vm.runInContext(block, context);
-    return { context, calls, alerts, nodes, formValues, submit: () => submit.call(form, { preventDefault() {} }) };
+    vm.runInContext(block.replace("@json(session('inactive_user_id'))", JSON.stringify(inactiveId)), context);
+    return { context, calls, alerts, nodes, formValues, tokenInput, tokenMeta, submit: () => submit.call(form, { preventDefault() {} }) };
 }
 
 test('online success prepares account data and files before enrolling the authenticated password', async () => {
@@ -87,6 +89,77 @@ test('server authentication and role rejections never use a cached offline crede
         assert.deepEqual(h.calls.map(call => call.type), ['fetch']);
         assert.equal(h.context.window.location.href, '');
     }
+});
+
+test('a server-confirmed inactive login revokes only that account and never uses a saved credential', async () => {
+    const h = harness({ fetcher: async () => response({ success: false, code: 'account_inactive', user_id: 42, message: 'Your account is inactive.' }, 403) });
+    h.context.window.OfflineDataConfig.user = user;
+    await h.submit();
+    assert.deepEqual(h.calls.map(call => call.type), ['fetch', 'revoke']);
+    assert.equal(h.calls[1].id, 42);
+    assert.equal(h.context.window.OfflineDataConfig.user, undefined);
+    assert.equal(h.context.window.location.href, '');
+    assert.equal(h.alerts[0].title, 'Login Failed');
+    assert.match(h.alerts[0].text, /inactive/);
+});
+
+test('an HTML inactive redirect revokes its saved account before another login attempt can start', async () => {
+    let finish;
+    const h = harness({ inactiveId: 42, auth: { revoke: () => new Promise(resolve => { finish = resolve; }) } });
+    const pending = h.submit(); await flush();
+    assert.equal(h.calls.length, 0);
+    assert.equal(h.context.window.location.href, '');
+    finish(); await pending;
+    assert.equal(h.calls[0].type, 'fetch');
+    assert.equal(h.context.window.location.href, '/dashboard');
+});
+
+test('the login page displays the actual server validation message', () => {
+    const errors = login.slice(login.indexOf('    @if($errors->any())'), login.indexOf('    @if(session(\'error\'))'));
+    assert.match(errors, /const errorMessage = @json\(\$errors->first\(\)\)/);
+    assert.doesNotMatch(errors, /Invalid credentials/);
+});
+
+test('an inactive account discovered during offline preparation prevents a successful login redirect', async () => {
+    const denied = Object.assign(new Error('Your account is inactive.'), { code: 'account_inactive', httpStatus: 403, user_id: 42, csrf_token: 'renewed-during-preparation' });
+    const h = harness({ data: { refresh: async () => { throw denied; } } });
+    await h.submit();
+    assert.equal(h.calls.some(call => ['enroll', 'authenticate', 'session'].includes(call.type)), false);
+    assert.equal(h.context.window.location.href, '');
+    assert.equal(h.alerts[0].title, 'Login Failed');
+    assert.match(h.alerts[0].text, /inactive/);
+    assert.equal(h.tokenInput.value, 'renewed-during-preparation');
+    assert.equal(h.nodes.password.value, '');
+});
+
+test('an earlier app-file failure cannot hide a later server inactive response', async () => {
+    let deny;
+    const h = harness({ data: {
+        refresh: () => new Promise((resolve, reject) => { deny = () => reject(Object.assign(new Error('Your account is inactive.'), { code: 'account_inactive' })); }),
+        refreshAssets: async () => { throw new Error('Files failed first'); }
+    } });
+    const pending = h.submit(); await flush();
+    assert.equal(h.context.window.location.href, '');
+    assert.equal(h.alerts.length, 0);
+    deny(); await pending;
+    assert.equal(h.context.window.location.href, '');
+    assert.match(h.alerts[0].text, /inactive/);
+});
+
+test('an inactive denial refreshes the form CSRF token so a different account can sign in next', async () => {
+    let attempt = 0;
+    const h = harness({ fetcher: async () => ++attempt === 1
+        ? response({ success: false, code: 'account_inactive', user_id: 42, csrf_token: 'renewed-csrf-token' }, 403)
+        : response({ success: true, user, offline_login: grant, redirect: '/dashboard' }) });
+    h.context.window.OfflineDataConfig.csrfToken = 'old-csrf-token';
+    await h.submit();
+    assert.equal(h.tokenInput.value, 'renewed-csrf-token');
+    assert.equal(h.tokenMeta.value, 'renewed-csrf-token');
+    assert.equal(h.context.window.OfflineDataConfig.csrfToken, 'renewed-csrf-token');
+    assert.equal(h.nodes.password.value, '');
+    h.nodes.password.value = 'example-password'; h.formValues.set('password', 'example-password');
+    await h.submit();
+    assert.equal(h.context.window.location.href, '/dashboard');
 });
 
 test('wrong offline password does not create a session or redirect', async () => {

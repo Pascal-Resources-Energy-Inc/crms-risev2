@@ -55,16 +55,23 @@ class LoginController extends Controller
 
         $user = Auth::user();
 
+        if ($this->isUserInactive($user)) {
+            Auth::logout();
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+
+            return $this->errorResponse($request, 'Your account is inactive. Contact your administrator.', 403, [
+                'code' => 'account_inactive',
+                'user_id' => $user->id,
+                'offline_login' => null,
+                'csrf_token' => csrf_token(),
+            ]);
+        }
+
         // role check
         if (!$this->validateSelectedRole($request, $user)) {
             Auth::logout();
             return $this->errorResponse($request, 'Invalid role selected.');
-        }
-
-        // inactive check
-        if ($this->isUserInactive($user)) {
-            Auth::logout();
-            return $this->errorResponse($request, 'Your account is inactive.');
         }
 
         $request->session()->regenerate();
@@ -97,10 +104,14 @@ class LoginController extends Controller
 
     protected function isUserInactive($user)
     {
-        if (strtolower($user->role) === 'area distributor') {
+        if ($user->isInactive()) {
+            return true;
+        }
+
+        if ($this->normalizeRole($user->role) === 'areadistributor') {
             $ad = AreaDistributor::where('user_id', $user->id)->first();
 
-            return !$ad || strtolower($ad->status ?? '') === 'inactive';
+            return !$ad || $ad->deleted_at || strtolower(trim((string) $ad->status)) === 'inactive';
         }
 
         return false;
@@ -137,16 +148,21 @@ class LoginController extends Controller
         return redirect($redirect);
     }
 
-    protected function errorResponse(Request $request, $message)
+    protected function errorResponse(Request $request, $message, $status = 422, array $details = [])
     {
         if ($request->expectsJson()) {
-            return response()->json([
+            return response()->json(array_merge([
                 'success' => false,
                 'message' => $message
-            ], 422);
+            ], $details), $status);
         }
 
-        return back()->withErrors(['email' => $message]);
+        $response = back()->withErrors(['email' => $message]);
+        if (($details['code'] ?? null) === 'account_inactive') {
+            $response->with('inactive_user_id', $details['user_id']);
+        }
+
+        return $response;
     }
 
     protected function redirectByRole($user)

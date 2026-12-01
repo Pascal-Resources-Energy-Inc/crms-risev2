@@ -331,3 +331,59 @@ test('credential revocation during password derivation prevents an in-flight off
     assert.equal(h.mutations.length, 0);
     assert.equal(h.saved.get('offline-pending-example'), 'existing pending transaction');
 });
+
+test('inactive revocation clears only the matching identity and preserves saved work and other credentials', async () => {
+    const h = harness();
+    await h.api.enroll(grant(), PASSWORD, 'account42@example.invalid');
+    await h.api.enroll(grant(43), PASSWORD, 'account43@example.invalid');
+    const user = await h.api.authenticate('account42@example.invalid', PASSWORD, 'dealer');
+    h.api.startSession(user);
+    h.env.OfflineDataConfig = { user: clone(user), headless: true };
+    await h.api.revoke(42);
+    assert.equal((await h.api.status(42)).ready, false);
+    assert.equal((await h.api.status(43)).ready, true);
+    assert.equal(h.saved.has('offlineUser'), false);
+    for (const field of ['id', 'name', 'email', 'role']) assert.equal(h.saved.has('current_user_' + field), false);
+    assert.equal(h.env.OfflineDataConfig.user, undefined);
+    assert.equal(h.saved.get('dealerCartData'), 'existing unsent cart');
+    assert.equal(h.saved.get('offline-pending-example'), 'existing pending transaction');
+    assert.throws(() => h.api.startSession(user), error => error.code === 'account_inactive');
+});
+
+test('revoking another account leaves the current session and configured identity intact', async () => {
+    const h = harness();
+    const user = h.api.startSession(grant(43).user);
+    h.env.OfflineDataConfig = { user: clone(user) };
+    const saved = new Map(h.saved);
+    await h.api.revoke(42);
+    assert.deepEqual(h.saved, saved);
+    assert.equal(h.env.OfflineDataConfig.user.id, 43);
+});
+
+test('inactive revocation during enrollment cannot recreate a verifier after password derivation', async () => {
+    const h = harness();
+    const original = h.env.crypto.subtle.deriveBits.bind(h.env.crypto.subtle);
+    let started, release;
+    const computing = new Promise(resolve => { started = resolve; });
+    const resumed = new Promise(resolve => { release = resolve; });
+    h.env.crypto.subtle = new Proxy(webcrypto.subtle, { get(target, property) {
+        if (property === 'deriveBits') return async (...args) => { const result = await original(...args); started(); await resumed; return result; };
+        const value = target[property]; return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const enrollment = h.api.enroll(grant(), PASSWORD, 'account42@example.invalid');
+    const rejected = assert.rejects(enrollment, error => error.code === 'account_inactive');
+    await computing;
+    await h.api.revoke(42);
+    release(); await rejected;
+    assert.equal((await h.api.status(42)).ready, false);
+    assert.equal(h.store.records.size, 0);
+    assert.equal(h.saved.get('offline-pending-example'), 'existing pending transaction');
+});
+
+test('a later authenticated online grant can prepare an account after reactivation', async () => {
+    const h = harness();
+    await h.api.revoke(42);
+    const enrollment = await h.api.enroll(grant(), PASSWORD, 'account42@example.invalid');
+    assert.equal(h.api.startSession(enrollment.user).id, 42);
+    assert.equal((await h.api.status(42)).ready, true);
+});

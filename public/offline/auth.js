@@ -7,6 +7,7 @@
     'use strict';
     const ITERATIONS = 600000;
     const store = adapter || browserStore();
+    const revoked = new Set(), revocations = new Map();
     const normalizeRole = value => String(value || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
     const allowed = new Set(['dealer', 'megadealer', 'centerchief', 'client', 'customer']);
     const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -92,13 +93,20 @@
             throw error('INVALID_GRANT', 'Online sign-in must finish before this account can be prepared offline.');
         }
         const user = safeUser(grant.user);
+        const revision = revocations.get(user.id) || 0;
         const identifiers = [...new Set([user.email, identifier, ...(Array.isArray(grant.identifiers) ? grant.identifiers : [])].map(normalizeIdentifier).filter(Boolean))];
         if (!identifiers.length) throw error('INVALID_GRANT', 'The online account has no sign-in identifier.');
         const salt = env.crypto.getRandomValues(new Uint8Array(32));
         const verifier = await derive(password, salt);
         if (Date.parse(grant.expires_at) <= Date.now()) throw error('EXPIRED_GRANT', 'Offline preparation expired. Sign in online again.');
+        if ((revocations.get(user.id) || 0) !== revision) throw error('account_inactive', 'Your account is inactive. Contact your administrator.');
         await store.put({ schema_version: 1, user_id: user.id, user, identifiers, algorithm: 'PBKDF2-SHA256', iterations: ITERATIONS,
             salt: hex(salt), verifier: hex(verifier), credential_version: grant.credential_version, expires_at: grant.expires_at, prepared_at: new Date().toISOString() });
+        if ((revocations.get(user.id) || 0) !== revision) {
+            await forget(user.id);
+            throw error('account_inactive', 'Your account is inactive. Contact your administrator.');
+        }
+        revoked.delete(user.id);
         return { ready: true, user: Object.assign({}, user, { offlineExpiresAt: grant.expires_at }), expires_at: grant.expires_at };
     }
     async function authenticate(identifier, password, selectedRole) {
@@ -119,6 +127,7 @@
             if (difference !== 0) continue;
             // A password or role update in another tab must invalidate an in-flight check.
             const latest = await store.get(record.user_id);
+            if (revoked.has(Number(record.user_id))) throw error('account_inactive', 'Your account is inactive. Contact your administrator.');
             if (!validRecord(latest) || latest.verifier !== record.verifier || latest.credential_version !== record.credential_version ||
                 latest.expires_at !== record.expires_at || normalizeRole(latest.user.role) !== normalizeRole(record.user.role) || Date.parse(latest.expires_at) <= Date.now()) {
                 throw error('ACCOUNT_CHANGED', 'This offline account changed. Sign in again with its current password.');
@@ -131,6 +140,25 @@
         const number = Number(id);
         if (Number.isSafeInteger(number) && number > 0) await store.remove(number);
     }
+    async function revoke(id) {
+        const number = Number(id);
+        if (!Number.isSafeInteger(number) || number < 1) return;
+        // Only a server-confirmed inactive response calls this. Keep all saved work.
+        revoked.add(number);
+        revocations.set(number, (revocations.get(number) || 0) + 1);
+        if (env.OfflineDataConfig && Number((env.OfflineDataConfig.user || {}).id) === number) delete env.OfflineDataConfig.user;
+        const storage = env.localStorage;
+        if (storage) {
+            let sessionId, currentId;
+            try { sessionId = Number((JSON.parse(storage.getItem('offlineUser') || 'null') || {}).id); } catch (_) {}
+            try { currentId = Number(storage.getItem('current_user_id')); } catch (_) {}
+            if (sessionId === number) { try { storage.removeItem('offlineUser'); } catch (_) {} }
+            if (currentId === number || (sessionId === number && !currentId)) {
+                ['current_user_id', 'current_user_name', 'current_user_email', 'current_user_role'].forEach(key => { try { storage.removeItem(key); } catch (_) {} });
+            }
+        }
+        await forget(number);
+    }
     async function reconcile(grant, id) {
         if (grant === null && id) { await forget(id); return; }
         if (!grant || !grant.user) return;
@@ -140,11 +168,12 @@
     async function status(id) {
         if (!available()) return { ready: false };
         const record = await store.get(Number(id));
-        return validRecord(record) && Date.parse(record.expires_at) > Date.now()
+        return !revoked.has(Number(id)) && validRecord(record) && Date.parse(record.expires_at) > Date.now()
             ? { ready: true, expires_at: record.expires_at, user: safeUser(record.user) } : { ready: false };
     }
     function startSession(value) {
         const user = safeUser(value);
+        if (revoked.has(user.id)) throw error('account_inactive', 'Your account is inactive. Contact your administrator.');
         if (user.offlineExpiresAt && (!Number.isFinite(Date.parse(user.offlineExpiresAt)) || Date.parse(user.offlineExpiresAt) <= Date.now())) throw error('EXPIRED_GRANT', 'Offline sign-in needs to be renewed online.');
         const session = Object.assign({}, user, { loginTime: new Date().toISOString() });
         const changes = { offlineUser: JSON.stringify(session), current_user_id: String(user.id), current_user_name: user.name, current_user_email: user.email, current_user_role: user.role };
@@ -158,5 +187,5 @@
         }
         return session;
     }
-    return { enroll, authenticate, reconcile, forget, status, startSession, normalizeIdentifier, roleMatches };
+    return { enroll, authenticate, reconcile, forget, revoke, status, startSession, normalizeIdentifier, roleMatches };
 });
