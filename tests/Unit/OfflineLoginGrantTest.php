@@ -68,4 +68,46 @@ class OfflineLoginGrantTest extends TestCase
         $this->container['config']->set('app.key', '');
         $this->assertNull(OfflineLoginGrant::forUser($this->user()));
     }
+
+    public function test_inactive_or_deleted_identity_cannot_prepare_offline_credentials()
+    {
+        foreach (['Dealer', 'mega_dealer', 'center_chief', 'Client', 'Customer'] as $role) {
+            $user = $this->user($role);
+            $user->status = ' iNaCtIvE ';
+            $this->assertNull(OfflineLoginGrant::forUser($user), $role . ' inactive user');
+            $user->status = 'Active';
+            $user->deleted_at = '2026-01-01 00:00:00';
+            $this->assertNull(OfflineLoginGrant::forUser($user), $role . ' deleted user');
+        }
+        $this->assertNull(OfflineLoginGrant::forUser($this->user('Inactive Dealer')));
+    }
+
+    public function profileRoles()
+    {
+        return [['Dealer', 'dealer'], ['mega_dealer', 'megaDealer'], ['center_chief', 'centerChief'], ['Client', 'client'], ['Customer', 'client']];
+    }
+
+    /** @dataProvider profileRoles */
+    public function test_inactive_or_deleted_owned_profile_cannot_prepare_offline_credentials($role, $relation)
+    {
+        $user = $this->user($role);
+        $user->{$relation}->status = ' Inactive ';
+        $this->assertNull(OfflineLoginGrant::forUser($user));
+        $user->{$relation}->status = 'Active';
+        $user->{$relation}->deleted_at = '2026-01-01 00:00:00';
+        $this->assertNull(OfflineLoginGrant::forUser($user));
+    }
+
+    /** @dataProvider profileRoles */
+    public function test_legacy_null_status_or_missing_profile_can_prepare_offline_credentials($role, $relation)
+    {
+        $user = $this->user($role);
+        $user->status = null;
+        $user->{$relation}->status = null;
+        $this->assertNotNull(OfflineLoginGrant::forUser($user));
+        $user->setRelation($relation, null);
+        $grant = OfflineLoginGrant::forUser($user);
+        $this->assertNotNull($grant);
+        $this->assertSame(['example@example.invalid'], $grant['identifiers']);
+    }
 }

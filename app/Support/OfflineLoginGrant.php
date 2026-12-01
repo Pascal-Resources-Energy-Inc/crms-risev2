@@ -11,6 +11,7 @@ class OfflineLoginGrant
         $key = (string) config('app.key');
         $passwordHash = (string) $user->getAuthPassword();
         if (!in_array($role, ['dealer', 'megadealer', 'centerchief', 'client', 'customer'], true) || $key === '' || $passwordHash === '') return null;
+        if ($user->isInactive()) return null;
 
         $profile = $user->isDealerLike()
             ? ($user->usesSrpPricing() ? $user->centerChief : ($user->usesMegaDealerPricing() ? $user->megaDealer : $user->dealer))

@@ -5,7 +5,7 @@
     else root.OfflineData = factory(root);
 })(typeof window !== 'undefined' ? window : this, function (env, adapter) {
     'use strict';
-    const config = env.OfflineDataConfig || {};
+    const config = env.OfflineDataConfig || (env.OfflineDataConfig = {});
     const script = env.document && env.document.currentScript;
     const base = new URL('../', script && script.src || new URL('offline/data.js', env.location.href));
     const store = adapter || browserStore();
@@ -98,6 +98,20 @@
             }, options));
             if (response.redirected || [401, 419].includes(response.status)) throw failure('Sign in online with this account, then update or sync again. Your saved work is kept.', response.redirected ? 401 : response.status);
             const json = await response.json().catch(() => null);
+            if (response.status === 403 && json && json.code === 'account_inactive') {
+                const denied = failure(json.message || 'Your account is inactive. Contact your administrator.', 403);
+                denied.code = 'account_inactive';
+                if (typeof json.csrf_token === 'string' && json.csrf_token) denied.csrf_token = json.csrf_token;
+                const id = Number(json.user_id);
+                if (Number.isSafeInteger(id) && id > 0) {
+                    denied.user_id = id;
+                    if (Number((config.user || {}).id) === id) delete config.user;
+                    if (env.OfflineAuth && typeof env.OfflineAuth.revoke === 'function') {
+                        try { await env.OfflineAuth.revoke(id); } catch (_) { /* Access stays denied even when device storage fails. */ }
+                    }
+                }
+                throw denied;
+            }
             if (!response.ok || !json) {
                 const errors = json && json.errors ? Object.values(json.errors).flat().join(' ') : '';
                 throw failure(errors || (json && json.message) || 'The app server is unavailable. Your saved work is kept.', response.status);

@@ -385,3 +385,51 @@ test('reconnecting automatically synchronizes pending transactions and refreshes
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(h.calls.filter(call => call.url && call.url.endsWith('/snapshot')).length, 2);
 });
+
+test('inactive snapshot, sync session, and order responses revoke access while preserving queued transactions and snapshots', async () => {
+    for (const endpoint of ['snapshot', 'session', 'orders']) {
+        const h = harness(), revoked = [];
+        await h.api.queueOrder(order());
+        const saved = clone(h.store.snapshots.get(42));
+        h.local.set('dealerCartData', 'unsent cart');
+        h.env.OfflineDataConfig.user = { id: 42, role: 'mega_dealer' };
+        h.env.OfflineAuth = { async revoke(id) { revoked.push(id); } };
+        h.setFetch(async url => {
+            if (url.endsWith('/' + endpoint)) return response({ success: false, code: 'account_inactive', user_id: 42, message: 'Your account is inactive.' }, 403);
+            if (url.endsWith('/session')) return response({ user_id: 42, csrf_token: 'synthetic-csrf-token' });
+            throw new Error('Unexpected request');
+        });
+        await assert.rejects(endpoint === 'snapshot' ? h.api.refresh() : h.api.sync(), error => error.code === 'account_inactive' && error.httpStatus === 403 && error.user_id === 42);
+        assert.deepEqual(revoked, [42]);
+        assert.equal(h.env.OfflineDataConfig.user, undefined);
+        assert.equal(h.store.rows.get(firstKey).status, 'pending');
+        assert.deepEqual(h.store.snapshots.get(42), saved);
+        assert.equal(h.local.get('dealerCartData'), 'unsent cart');
+    }
+});
+
+test('ordinary authorization failures do not revoke an offline credential', async () => {
+    const h = harness(), revoked = [];
+    h.env.OfflineAuth = { async revoke(id) { revoked.push(id); } };
+    h.setFetch(async () => response({ message: 'Forbidden' }, 403));
+    await assert.rejects(h.api.refresh(), error => error.httpStatus === 403 && !error.code);
+    assert.deepEqual(revoked, []);
+});
+
+test('server inactivity removes the current page identity and blocks new local queue operations', async () => {
+    const h = harness();
+    await h.api.queueOrder(order());
+    h.storage.setItem('offlineUser', JSON.stringify({ id: 42, role: 'mega_dealer' }));
+    h.storage.setItem('current_user_id', '42');
+    h.env.getOfflineUser = () => JSON.parse(h.storage.getItem('offlineUser') || 'null');
+    h.env.OfflineDataConfig.user = { id: 42, role: 'mega_dealer' };
+    h.env.OfflineAuth = require('../../public/offline/auth.js')(h.env, { async remove() {} });
+    h.setFetch(async () => response({ success: false, code: 'account_inactive', user_id: 42 }, 403));
+    await assert.rejects(h.api.refresh(), error => error.code === 'account_inactive');
+    assert.equal(h.api.identity(), null);
+    await assert.rejects(h.api.queueOrder(order({ idempotency_key: secondKey })), /Sign in online/);
+    await assert.rejects(h.api.getSnapshot(), /Sign in online/);
+    assert.equal(h.store.rows.size, 1);
+    assert.equal(h.store.rows.get(firstKey).status, 'pending');
+    assert.equal(h.store.snapshots.has(42), true);
+});

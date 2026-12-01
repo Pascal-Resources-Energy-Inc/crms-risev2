@@ -677,12 +677,7 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     @if($errors->any())
-        let errorMessage = '';
-        @if($errors->has('email') || $errors->has('password'))
-            errorMessage = 'Invalid credentials. Please check your email/phone and password.';
-        @else
-            errorMessage = @json($errors->first());
-        @endif
+        const errorMessage = @json($errors->first());
         
         Swal.fire({
             icon: 'error',
@@ -702,6 +697,12 @@ document.addEventListener('DOMContentLoaded', function() {
     @endif
 
     // Online sign-in prepares only the successfully authenticated account.
+    const inactiveAccountId = Number(@json(session('inactive_user_id')));
+    const inactiveAccountCleanup = (async () => {
+        if (!Number.isSafeInteger(inactiveAccountId) || inactiveAccountId < 1) return;
+        if (window.OfflineDataConfig && Number((window.OfflineDataConfig.user || {}).id) === inactiveAccountId) delete window.OfflineDataConfig.user;
+        if (window.OfflineAuth && typeof window.OfflineAuth.revoke === 'function') await window.OfflineAuth.revoke(inactiveAccountId);
+    })().catch(() => { /* A known inactive account stays blocked by the verifier runtime. */ });
     const loginForm = document.getElementById('loginForm');
     if (loginForm) {
         loginForm.addEventListener('submit', async function(event) {
@@ -725,8 +726,17 @@ document.addEventListener('DOMContentLoaded', function() {
                 await Swal.fire({ icon: 'success', title: 'Signed in offline', text: 'Your saved account is ready.', timer: 1000, showConfirmButton: false });
                 window.location.href = offlineUrl;
             }
+            function renewCsrfToken(token) {
+                if (typeof token !== 'string' || !token) return;
+                const tokenInput = loginForm.querySelector('input[name="_token"]');
+                const tokenMeta = document.querySelector('meta[name="csrf-token"]');
+                if (tokenInput) tokenInput.value = token;
+                if (tokenMeta) tokenMeta.setAttribute('content', token);
+                if (window.OfflineDataConfig && Object.prototype.hasOwnProperty.call(window.OfflineDataConfig, 'csrfToken')) window.OfflineDataConfig.csrfToken = token;
+            }
 
             try {
+                await inactiveAccountCleanup;
                 if (navigator.onLine === false) { await useSavedLogin(); return; }
                 const controller = new AbortController();
                 const timer = setTimeout(() => controller.abort(), 10000);
@@ -743,6 +753,20 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (response.status === 503) { await useSavedLogin(); return; }
                 const contentType = response.headers.get('content-type') || '';
                 const result = contentType.includes('application/json') ? await response.json() : {};
+                if (response.status === 403 && result.code === 'account_inactive') {
+                    renewCsrfToken(result.csrf_token);
+                    document.getElementById('password').value = '';
+                    const id = Number(result.user_id);
+                    if (Number.isSafeInteger(id) && id > 0) {
+                        if (window.OfflineDataConfig && Number((window.OfflineDataConfig.user || {}).id) === id) delete window.OfflineDataConfig.user;
+                        if (window.OfflineAuth && typeof window.OfflineAuth.revoke === 'function') {
+                            try { await window.OfflineAuth.revoke(id); } catch (_) { /* The server denial still prevents sign-in. */ }
+                        }
+                    }
+                    const denied = new Error(result.message || 'Your account is inactive. Contact your administrator.');
+                    denied.code = 'account_inactive';
+                    throw denied;
+                }
 
                 if (response.ok && result.success) {
                     let offlineReady = false, setupWarning = '';
@@ -751,13 +775,16 @@ document.addEventListener('DOMContentLoaded', function() {
                         window.OfflineDataConfig.user = result.user;
                         try {
                             if (!window.OfflineAuth) throw new Error('Offline sign-in files have not loaded. Refresh while connected and sign in again.');
-                            await window.OfflineAuth.startSession(result.user);
                             if (result.offline_login === null) {
                                 await window.OfflineAuth.forget(result.user.id);
+                                await window.OfflineAuth.startSession(result.user);
                             } else if (result.offline_login) {
                                 submitButton.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Preparing offline sign-in...';
                                 if (!window.OfflineData) throw new Error('Offline account files have not loaded. Refresh while connected and sign in again.');
-                                const [snapshot] = await Promise.all([window.OfflineData.refresh(), window.OfflineData.refreshAssets()]);
+                                const prepared = await Promise.allSettled([window.OfflineData.refresh(), window.OfflineData.refreshAssets()]);
+                                if (prepared[0].status === 'rejected') throw prepared[0].reason;
+                                if (prepared[1].status === 'rejected') throw prepared[1].reason;
+                                const snapshot = prepared[0].value;
                                 const grant = snapshot && snapshot.offline_login;
                                 if (!grant || grant.credential_version !== result.offline_login.credential_version || Number(grant.user.id) !== Number(result.user.id)) {
                                     throw new Error('Account credentials changed during setup. Sign in again to prepare offline access.');
@@ -766,7 +793,10 @@ document.addEventListener('DOMContentLoaded', function() {
                                 await window.OfflineAuth.startSession(enrollment.user);
                                 offlineReady = true;
                             } else throw new Error('This server has not prepared offline sign-in yet. Refresh while connected and sign in again.');
-                        } catch (error) { setupWarning = error.message || 'Offline setup did not finish. Stay connected and sign in again before using this account offline.'; }
+                        } catch (error) {
+                            if (error.code === 'account_inactive') throw error;
+                            setupWarning = error.message || 'Offline setup did not finish. Stay connected and sign in again before using this account offline.';
+                        }
                     }
                     document.getElementById('password').value = '';
                     const status = document.getElementById('offlineSetupStatus');
@@ -787,6 +817,10 @@ document.addEventListener('DOMContentLoaded', function() {
                 const firstError = result.errors && Object.values(result.errors).flat()[0];
                 await Swal.fire({ icon: 'error', title: 'Login Failed', text: firstError || result.message || 'Invalid credentials. Please check your email/phone and password.', confirmButtonColor: '#5DADE2' });
             } catch (error) {
+                if (error.code === 'account_inactive') {
+                    renewCsrfToken(error.csrf_token);
+                    document.getElementById('password').value = '';
+                }
                 await Swal.fire({ icon: 'error', title: 'Login Failed', text: error.message || 'Unable to sign in. Connect and prepare this account for offline access.', confirmButtonColor: '#5DADE2' });
             } finally {
                 formData.delete('password');

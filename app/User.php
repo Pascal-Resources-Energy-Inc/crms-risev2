@@ -45,6 +45,30 @@ class User extends Authenticatable
         return $this->hasOne(CenterChief::class, 'user_id');
     }
 
+    /** Check both the login account and its own primary-database profile. */
+    public function isInactive()
+    {
+        if ($this->getAttribute('deleted_at')
+            || strtolower(trim((string) $this->getAttribute('status'))) === 'inactive'
+            || preg_match('/^inactive(?:[\s_-]+|$)/i', trim((string) $this->role))) {
+            return true;
+        }
+
+        $profiles = [
+            'dealer' => 'dealer',
+            'megadealer' => 'megaDealer',
+            'centerchief' => 'centerChief',
+            'client' => 'client',
+            'customer' => 'client',
+        ];
+        $relation = $profiles[$this->normalizedRole()] ?? null;
+        $profile = $relation ? $this->getRelationValue($relation) : null;
+
+        // Older accounts may have neither a status nor a linked profile.
+        return $profile && ($profile->getAttribute('deleted_at')
+            || strtolower(trim((string) $profile->getAttribute('status'))) === 'inactive');
+    }
+
     /** Dealer-facing roles use the dealer workspace and operational permissions. */
     public function isDealerLike()
     {
